@@ -153,6 +153,9 @@ func TestRunJob(t *testing.T) {
 	// scheduled time for checking
 	scheduleTime := time.Now().Add(1 * time.Second).UTC()
 
+	// absolute deadline for checking
+	futureDeadline := time.Now().Add(1 * time.Hour).UTC()
+
 	// Past time for error checking
 	pastTime := time.Now().UTC().Add(-1 * time.Hour)
 
@@ -201,6 +204,44 @@ func TestRunJob(t *testing.T) {
 			name:       "Failure - Past Schedule",
 			jobIDParam: jobID.String(),
 			body:       api.RunJobRequest{ScheduledAt: &pastTime},
+			mockSetup: func(m *mockStore) {
+				m.getJobByIDResp = validJob
+			},
+			expectedStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "Success - Deadline accepted and persisted",
+			jobIDParam: jobID.String(),
+			body:       api.RunJobRequest{DeadlineAt: &futureDeadline},
+			mockSetup: func(m *mockStore) {
+				m.getJobByIDResp = validJob
+			},
+			expectedStatus: http.StatusOK,
+			verify: func(t *testing.T, m *mockStore) {
+				if m.capturedDeadlineAt == nil {
+					t.Fatal("expected deadline to be persisted on the execution")
+				}
+				if diff := m.capturedDeadlineAt.Sub(futureDeadline); diff > time.Second || diff < -time.Second {
+					t.Errorf("deadline not propagated correctly: got %v want %v", *m.capturedDeadlineAt, futureDeadline)
+				}
+			},
+		},
+		{
+			name:       "Failure - Deadline in the past",
+			jobIDParam: jobID.String(),
+			body:       api.RunJobRequest{DeadlineAt: &pastTime},
+			mockSetup: func(m *mockStore) {
+				m.getJobByIDResp = validJob
+			},
+			expectedStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "Failure - Deadline before scheduled time",
+			jobIDParam: jobID.String(),
+			body: api.RunJobRequest{
+				ScheduledAt: &scheduleTime,
+				DeadlineAt:  &pastTime,
+			},
 			mockSetup: func(m *mockStore) {
 				m.getJobByIDResp = validJob
 			},

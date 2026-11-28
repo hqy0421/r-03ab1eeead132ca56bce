@@ -62,6 +62,8 @@ type mockStore struct {
 	setVisibleErr              error
 	completeErr                error
 	failErr                    error
+	expireErr                  error
+	getLeaseErr                error
 	countRunningExecutionsResp int64
 	countRunningExecutionsErr  error
 	updateCallbackStatusErr    error
@@ -76,6 +78,13 @@ type mockStore struct {
 	capturedLimit        int
 	capturedVisibleAfter time.Time
 	capturedPriority     int
+	capturedDeadlineAt   *time.Time
+	capturedExpireErrMsg string
+
+	// Call counters for terminal-state routing
+	expireCalls   int
+	failCalls     int
+	completeCalls int
 
 	dequeueBatchResp []store.QueueItem
 	dequeueBatchErr  error
@@ -102,6 +111,7 @@ func (m *mockStore) GetJobByID(ctx context.Context, id uuid.UUID) (*store.Job, e
 
 func (m *mockStore) CreateExecution(ctx context.Context, tx store.DBTransaction, execution *store.Execution) error {
 	m.capturedPriority = execution.Priority
+	m.capturedDeadlineAt = execution.DeadlineAt
 	return m.createExecErr
 }
 
@@ -155,11 +165,26 @@ func (m *mockStore) SetVisibleAfter(ctx context.Context, tx store.DBTransaction,
 }
 
 func (m *mockStore) Complete(ctx context.Context, tx store.DBTransaction, executionID uuid.UUID, exitCode int, result json.RawMessage) error {
+	m.completeCalls++
 	return m.completeErr
 }
 
 func (m *mockStore) Fail(ctx context.Context, tx store.DBTransaction, executionID uuid.UUID, exitCode *int, errMsg string) error {
+	m.failCalls++
 	return m.failErr
+}
+
+func (m *mockStore) Expire(ctx context.Context, tx store.DBTransaction, executionID uuid.UUID, errMsg string) error {
+	m.expireCalls++
+	m.capturedExpireErrMsg = errMsg
+	return m.expireErr
+}
+
+func (m *mockStore) GetLeaseExpiresAt(ctx context.Context, tx store.DBTransaction, executionID uuid.UUID) (time.Time, error) {
+	if m.getLeaseErr != nil {
+		return time.Time{}, m.getLeaseErr
+	}
+	return time.Now().Add(5 * time.Minute), nil
 }
 
 func (m *mockStore) Count(ctx context.Context) (int64, error) {

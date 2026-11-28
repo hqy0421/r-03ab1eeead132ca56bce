@@ -55,7 +55,12 @@ type CreateJobResponse struct {
 
 // RunJobRequest is the request body for submitting a new execution of a job.
 type RunJobRequest struct {
-	ScheduledAt     *time.Time        `json:"scheduled_at"`
+	ScheduledAt *time.Time `json:"scheduled_at,omitempty"`
+	// DeadlineAt is an optional absolute point in time after which the
+	// execution loses its value. It must be later than ScheduledAt (if given).
+	// Once the deadline passes the execution is never (re)started and any
+	// running attempt is terminated and marked EXPIRED.
+	DeadlineAt      *time.Time        `json:"deadline_at,omitempty"`
 	CallbackURL     *string           `json:"callback_url,omitempty"`
 	CallbackHeaders map[string]string `json:"callback_headers,omitempty"`
 }
@@ -82,6 +87,7 @@ type ExecutionResponse struct {
 	Priority       int             `json:"priority"`
 	Attempt        int             `json:"attempt"`
 	ScheduledAt    *time.Time      `json:"scheduled_at"`
+	DeadlineAt     *time.Time      `json:"deadline_at,omitempty"`
 	StartedAt      *time.Time      `json:"started_at,omitempty"`
 	CompletedAt    *time.Time      `json:"completed_at,omitempty"`
 	ExitCode       *int            `json:"exit_code,omitempty"`
@@ -91,11 +97,26 @@ type ExecutionResponse struct {
 	CallbackStatus string          `json:"callback_status,omitempty"`
 }
 
+// Reasons a worker reports alongside a failed/expired execution result.
+// The controller uses these to distinguish which boundary was hit.
+const (
+	// ResultReasonTimeout: the job's own timeout (DefaultTimeout) was hit.
+	ResultReasonTimeout = "timeout"
+	// ResultReasonDeadline: the execution's absolute deadline was hit.
+	ResultReasonDeadline = "deadline"
+	// ResultReasonLeaseLost: the queue visibility lease expired before the
+	// attempt finished (heartbeats could not extend it).
+	ResultReasonLeaseLost = "lease_lost"
+)
+
 // ExecutionResultRequest represents the result of an execution
 type ExecutionResultRequest struct {
 	ExitCode *int            `json:"exit_code"`
 	Error    string          `json:"error"`
 	Result   json.RawMessage `json:"result"`
+	// Reason optionally classifies the failure boundary. Empty means an
+	// ordinary failure. One of ResultReason* constants.
+	Reason string `json:"reason,omitempty"`
 }
 
 // DequeueRequest represents the payload sent by a worker to claim new jobs.
@@ -112,6 +133,10 @@ type DequeueRequest struct {
 type DequeuedExecution struct {
 	ExecutionID uuid.UUID       `json:"execution_id"`
 	Payload     json.RawMessage `json:"payload"` // Contains the store.Job and Trace context
+	// DeadlineAt is the absolute deadline of the execution, nil if none.
+	DeadlineAt *time.Time `json:"deadline_at,omitempty"`
+	// LeaseExpiresAt is when the worker's claim on this execution expires.
+	LeaseExpiresAt time.Time `json:"lease_expires_at"`
 }
 
 // DequeueResponse is the payload returned by the Controller containing the claimed jobs.
@@ -124,6 +149,12 @@ type ErrorResponse struct {
 	Error   string `json:"error"`
 	Code    string `json:"code,omitempty"`
 	Details string `json:"details,omitempty"`
+}
+
+// HeartbeatResponse confirms a visibility extension and tells the worker the
+// new lease boundary, clamped so the lease never extends past the deadline.
+type HeartbeatResponse struct {
+	LeaseExpiresAt time.Time `json:"lease_expires_at"`
 }
 
 // AddLogRequest is the payload sent by the Worker.

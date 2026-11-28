@@ -167,6 +167,20 @@ func (h *Handlers) RunJob(w http.ResponseWriter, r *http.Request) {
 		scheduledAt = *req.ScheduledAt
 	}
 
+	var deadlineAt *time.Time
+	if req.DeadlineAt != nil {
+		if req.DeadlineAt.Before(now) {
+			h.httpError(w, "Deadline cannot be in the past", http.StatusBadRequest)
+			return
+		}
+		if req.DeadlineAt.Before(scheduledAt) {
+			h.httpError(w, "Deadline must be at or after the scheduled time", http.StatusBadRequest)
+			return
+		}
+		deadline := req.DeadlineAt.UTC()
+		deadlineAt = &deadline
+	}
+
 	execution := &store.Execution{
 		ID:              uuid.New(),
 		JobID:           jobID,
@@ -177,6 +191,7 @@ func (h *Handlers) RunJob(w http.ResponseWriter, r *http.Request) {
 		CallbackHeaders: callbackHeaders,
 		CallbackStatus:  callbackStatus,
 		ScheduledAt:     &scheduledAt,
+		DeadlineAt:      deadlineAt,
 		CreatedAt:       createdAt,
 	}
 

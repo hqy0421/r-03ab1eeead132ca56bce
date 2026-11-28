@@ -39,6 +39,7 @@ jobplane allows teams to define background jobs, enqueue executions, and run the
 - **Pluggable Runtimes** – Supports **Kubernetes Jobs**, Docker containers, and local processes (`exec`)
 - **Structured Result Collection** – Jobs write `result.json`; results are persisted as JSONB in the database
 - **Scheduled Execution** – Schedule jobs to run at a specific future time (RFC3339)
+- **Absolute Execution Deadlines** – Jobs past their `deadline_at` are never started, finish in a queryable `EXPIRED` terminal state, and retries that would land past the deadline are suppressed
 - **Priority Queues** – Prioritize critical workloads (Critical, High, Normal, Low)
 - **Dead Letter Queue (DLQ)** – Automatic handling, inspection, and retry of permanently failed jobs
 - **Postgres-Backed Queue** – `SELECT FOR UPDATE SKIP LOCKED` for reliable, transactional job claiming
@@ -147,6 +148,27 @@ Results are stored as JSONB and returned via the `GET /executions/{id}` endpoint
 ./bin/jobctl run <job-id> --schedule "2024-12-31T23:59:00Z"
 ```
 
+### Set an Absolute Deadline
+
+A deadline is an absolute cutoff (RFC3339), independent of the job's own timeout:
+
+```bash
+# The execution is only started if the deadline has not passed
+./bin/jobctl run <job-id> --deadline "2024-12-31T23:59:00Z"
+
+# Or inline at submit time
+./bin/jobctl submit --name "urgent" --image "alpine" -c "echo" \
+  --deadline "2024-12-31T23:59:00Z"
+```
+
+Deadline semantics:
+
+- **Queued and due** – An execution whose deadline passes while queued is never started. It transitions to the terminal status `EXPIRED` (queryable via `GET /executions/{id}`) and is not sent to the DLQ.
+- **Running** – The runtime context is bounded by `min(job timeout, time remaining until deadline)`. A job with 2 seconds of deadline left cannot run for a 30-second default timeout.
+- **Retries** – If the exponential backoff would make the next attempt start after the deadline, no retry is scheduled and the execution expires instead.
+- **Lease interaction** – Heartbeat-driven lease extensions are clamped to the deadline; the result distinguishes `timeout` (job limit), `deadline` (absolute cutoff), and `lease_lost` (queue visibility) via the result API's `reason` field.
+- Expired executions cannot be retried from the DLQ.
+
 ### Manage Failed Jobs (DLQ)
 
 ```bash
@@ -163,8 +185,8 @@ Results are stored as JSONB and returned via the `GET /executions/{id}` endpoint
 | `POST` | `/tenants` | Create a new tenant |
 | `PATCH` | `/tenants/{id}` | Update tenant settings |
 | `POST` | `/jobs` | Create a job definition |
-| `POST` | `/jobs/{id}/run` | Run a job (creates execution) |
-| `GET` | `/executions/{id}` | Get execution status + result |
+| `POST` | `/jobs/{id}/run` | Run a job (creates execution; optional `scheduled_at`, `deadline_at`) |
+| `GET` | `/executions/{id}` | Get execution status + result (statuses include `EXPIRED`) |
 | `GET` | `/executions/{id}/logs` | Get execution logs |
 | `GET` | `/executions/dlq` | List dead-letter queue |
 | `POST` | `/executions/dlq/{id}/retry` | Retry a DLQ execution |
@@ -174,9 +196,12 @@ Results are stored as JSONB and returned via the `GET /executions/{id}` endpoint
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | `POST` | `/internal/executions/dequeue` | Worker claims jobs |
-| `PUT` | `/internal/executions/{id}/heartbeat` | Extend visibility |
-| `PUT` | `/internal/executions/{id}/result` | Submit execution result |
+| `PUT` | `/internal/executions/{id}/heartbeat` | Extend visibility (response returns the lease boundary, clamped to the deadline) |
+| `PUT` | `/internal/executions/{id}/result` | Submit execution result; `reason` is one of `timeout`, `deadline`, `lease_lost` |
 | `POST` | `/internal/executions/{id}/logs` | Push execution logs |
+
+Execution statuses: `PENDING`, `SCHEDULED`, `RUNNING`, `SUCCEEDED`, `FAILED`, `CANCELLED`, `EXPIRED`.
+`EXPIRED` is a terminal state: it is queryable like any other execution, never enters the DLQ, and is rejected by the DLQ retry endpoint.
 
 ## Architecture Invariants
 

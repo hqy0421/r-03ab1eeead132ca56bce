@@ -73,6 +73,7 @@ func TestRunCommand_WithCallbackURL(t *testing.T) {
 
 	// Reset the package-level flag var from previous tests
 	callbackURL = ""
+	t.Cleanup(func() { callbackURL = "" })
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Decode the body and verify callback_url is present
@@ -115,6 +116,81 @@ func TestRunCommand_WithCallbackURL(t *testing.T) {
 	}
 	if !strings.Contains(output, "exec-cb-123") {
 		t.Errorf("expected execution ID in output, got: %s", output)
+	}
+}
+
+func TestRunCommand_WithDeadline(t *testing.T) {
+	resetViper()
+
+	// Reset the package-level flag var from previous tests
+	deadlineAt = ""
+	t.Cleanup(func() { deadlineAt = "" })
+
+	const deadline = "2030-01-02T15:04:05Z"
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("failed to decode request body: %v", err)
+		}
+
+		got, ok := body["deadline_at"]
+		if !ok {
+			t.Fatal("expected deadline_at in request body, but it was missing")
+		}
+		if got != deadline {
+			t.Errorf("expected deadline_at %q, got: %v", deadline, got)
+		}
+
+		w.WriteHeader(http.StatusOK)
+		json.NewEncoder(w).Encode(map[string]string{
+			"execution_id": "exec-dl-123",
+		})
+	}))
+	defer server.Close()
+
+	viper.Set("url", server.URL)
+	viper.Set("token", "test-token")
+
+	var stdout bytes.Buffer
+	rootCmd.SetOut(&stdout)
+	rootCmd.SetErr(&stdout)
+	rootCmd.SetArgs([]string{"run", "test-job-id", "--deadline", deadline})
+
+	err := rootCmd.Execute()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	output := stdout.String()
+	if !strings.Contains(output, "exec-dl-123") {
+		t.Errorf("expected execution ID in output, got: %s", output)
+	}
+}
+
+func TestRunCommand_InvalidDeadline(t *testing.T) {
+	resetViper()
+	deadlineAt = ""
+	t.Cleanup(func() { deadlineAt = "" })
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("no HTTP request should be made when the deadline format is invalid")
+	}))
+	defer server.Close()
+
+	viper.Set("url", server.URL)
+	viper.Set("token", "test-token")
+
+	var stdout bytes.Buffer
+	rootCmd.SetOut(&stdout)
+	rootCmd.SetErr(&stdout)
+	rootCmd.SetArgs([]string{"run", "test-job-id", "--deadline", "not-a-timestamp"})
+
+	if err := rootCmd.Execute(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "Invalid deadline format") {
+		t.Errorf("expected invalid deadline message, got: %s", stdout.String())
 	}
 }
 

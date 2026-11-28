@@ -55,6 +55,16 @@ type executionPayload struct {
 	Trace propagation.MapCarrier `json:"trace"`
 }
 
+// failureReason classifies which boundary terminated an execution.
+type failureReason string
+
+const (
+	reasonNone      failureReason = ""
+	reasonTimeout   failureReason = "timeout"    // job's own DefaultTimeout
+	reasonDeadline  failureReason = "deadline"   // absolute deadline reached
+	reasonLeaseLost failureReason = "lease_lost" // queue lease expired
+)
+
 // New creates a new worker agent.
 // tenantIDs: Optional. If provided, this worker only pulls jobs for these specific tenants.
 func New(rt runtime.Runtime, config AgentConfig, tenantIDs []uuid.UUID) *Agent {
@@ -160,15 +170,15 @@ func (a *Agent) Run(ctx context.Context) error {
 				sem <- struct{}{}
 
 				wg.Add(1)
-				go func(execID uuid.UUID, payload json.RawMessage) {
+				go func(item api.DequeuedExecution) {
 					defer wg.Done()
 					defer func() {
 						<-sem
 						// Signal that a slot is now available - trigger immediate re-poll
 						triggerPoll()
 					}()
-					a.processItem(ctx, execID, payload)
-				}(item.ExecutionID, item.Payload)
+					a.processItem(ctx, item)
+				}(item)
 			}
 
 			// If we got jobs and there are still slots available, poll again immediately
@@ -220,7 +230,18 @@ func (a *Agent) fetchWork(ctx context.Context, limit int) ([]api.DequeuedExecuti
 }
 
 // processItem processes a single execution that has already been dequeued.
-func (a *Agent) processItem(ctx context.Context, execID uuid.UUID, payload json.RawMessage) {
+// Boundary model:
+//   - The execution context is bounded by min(job DefaultTimeout, remaining
+//     time until the absolute deadline), so a job with 2s of deadline left
+//     can never run for a 30s default timeout.
+//   - The queue visibility lease is a MOVING boundary (each heartbeat extends
+//     it) and is enforced separately by a leaseGuard that cancels the context
+//     if the lease is ever allowed to expire.
+//   - The reported reason distinguishes which boundary fired: "timeout",
+//     "deadline", or "lease_lost".
+func (a *Agent) processItem(ctx context.Context, item api.DequeuedExecution) {
+	execID := item.ExecutionID
+	payload := item.Payload
 	var wrapper executionPayload
 	var traceCtx context.Context
 
@@ -240,7 +261,8 @@ func (a *Agent) processItem(ctx context.Context, execID uuid.UUID, payload json.
 		// Fallback: Try unmarshaling directly to Job (old format / backward compatibility)
 		if err := json.Unmarshal(payload, &jobDef); err != nil {
 			log.Printf("Failed to unmarshal job payload: %v", err)
-			a.sendResult(ctx, execID, nil, fmt.Sprintf("Invalid payload: %v", err))
+			a.sendResultWithReason(ctx, execID, nil,
+				fmt.Sprintf("Invalid payload: %v", err), nil, reasonNone)
 			return
 		}
 		traceCtx = ctx
@@ -259,6 +281,48 @@ func (a *Agent) processItem(ctx context.Context, execID uuid.UUID, payload json.
 
 	log.Printf("Processing execution %s", execID)
 
+	// Boundary 1: job's own timeout
+	jobTimeout := 30 * time.Minute
+	if jobDef.DefaultTimeout > 0 {
+		jobTimeout = time.Duration(jobDef.DefaultTimeout) * time.Second
+	}
+
+	// Boundary 2: absolute deadline remaining.
+	// The exec context is bounded by min(job timeout, deadline remaining).
+	// The queue lease (boundary 3) is NOT folded into this timeout because a
+	// successful heartbeat extends the lease; a fixed timeout would fire at the
+	// stale initial boundary even after renewal. The lease is enforced instead
+	// by a dedicated guard that follows the moving lease boundary.
+	now := time.Now()
+	effectiveTimeout := jobTimeout
+	contextBoundedByDeadline := false
+	if item.DeadlineAt != nil {
+		deadlineRemaining := item.DeadlineAt.Sub(now)
+		if deadlineRemaining <= 0 {
+			// Already due at processing time: never start, report expiry.
+			log.Printf("Execution %s already past deadline, not starting", execID)
+			a.sendResultWithReason(context.Background(), execID, nil,
+				fmt.Sprintf("Execution expired before start: absolute deadline %s reached",
+					item.DeadlineAt.UTC().Format(time.RFC3339)),
+				nil, reasonDeadline)
+			return
+		}
+		if deadlineRemaining < effectiveTimeout {
+			effectiveTimeout = deadlineRemaining
+			contextBoundedByDeadline = true
+		}
+		span.SetAttributes(attribute.String("execution.deadline_at", item.DeadlineAt.UTC().Format(time.RFC3339)))
+	}
+
+	// A lease that has already expired means another worker may pick the job up
+	// at any moment; do not start a duplicate attempt.
+	if !item.LeaseExpiresAt.IsZero() && !item.LeaseExpiresAt.After(now) {
+		log.Printf("Execution %s lease already expired, not starting", execID)
+		a.sendResultWithReason(context.Background(), execID, nil,
+			"Execution lease expired before start", nil, reasonLeaseLost)
+		return
+	}
+
 	runtimeOpts := runtime.StartOptions{
 		Image:   jobDef.Image,
 		Command: jobDef.Command,
@@ -266,20 +330,28 @@ func (a *Agent) processItem(ctx context.Context, execID uuid.UUID, payload json.
 			"JOBPLANE_EXECUTION_ID": execID.String(),
 			"JOBPLANE_JOB_ID":       jobDef.ID.String(),
 		},
-		Timeout: jobDef.DefaultTimeout,
+		Timeout: int(effectiveTimeout.Seconds()),
+	}
+	if item.DeadlineAt != nil {
+		runtimeOpts.Env["JOBPLANE_DEADLINE"] = item.DeadlineAt.UTC().Format(time.RFC3339)
 	}
 
-	// Determine timeout: use job's DefaultTimeout, or fall back to 30 minutes
-	timeout := 30 * time.Minute
-	if jobDef.DefaultTimeout > 0 {
-		timeout = time.Duration(jobDef.DefaultTimeout) * time.Second
-	}
-
-	// Create execution context with timeout.
+	// Create execution context bounded by the effective (shortest) timeout.
 	// This is independent of the worker's poll context - we want the job
 	// to complete even if SIGTERM is received (graceful drain).
-	execContext, cancel := context.WithTimeout(spanCtx, timeout)
+	execContext, cancel := context.WithTimeout(spanCtx, effectiveTimeout)
 	defer cancel()
+
+	// Boundary 3: the queue visibility lease, which moves forward with every
+	// successful heartbeat. If it is ever reached without renewal the worker
+	// has lost its claim and another worker could start the same execution, so
+	// the attempt must be terminated immediately.
+	leaseState := newLeaseGuard(item.LeaseExpiresAt)
+	defer leaseState.stop()
+	go leaseState.watch(execContext, func() {
+		log.Printf("Execution %s lost its queue lease", execID)
+		cancel()
+	})
 
 	// Metric setup: use a pointer so deferred function captures the final status
 	meter := otel.Meter("jobplane-worker")
@@ -310,7 +382,9 @@ func (a *Agent) processItem(ctx context.Context, execID uuid.UUID, payload json.
 	handle, err := a.runtime.Start(execContext, runtimeOpts)
 	if err != nil {
 		log.Printf("Failed to start runtime for %s: %v", execID, err)
-		a.sendResult(context.Background(), execID, nil, fmt.Sprintf("Failed to start runtime. %s", err.Error()))
+		reason := classifyContextFailure(execContext, leaseState, contextBoundedByDeadline)
+		a.sendResultWithReason(context.Background(), execID, nil,
+			fmt.Sprintf("Failed to start runtime. %s", err.Error()), nil, reason)
 		return // status already defaults to "failure"
 	}
 	// Cleanup
@@ -319,7 +393,7 @@ func (a *Agent) processItem(ctx context.Context, execID uuid.UUID, payload json.
 	// Start heartbeat to refresh visibility timeout during execution
 	heartbeatCtx, cancelHeartbeat := context.WithCancel(context.Background())
 	defer cancelHeartbeat()
-	go a.runHeartbeat(heartbeatCtx, execID)
+	go a.runHeartbeat(heartbeatCtx, execID, leaseState)
 
 	// Using WaitGroup to track logs
 	var wg sync.WaitGroup
@@ -341,19 +415,37 @@ func (a *Agent) processItem(ctx context.Context, execID uuid.UUID, payload json.
 		span.RecordError(err)
 		// status already defaults to "failure"
 
-		// Check if this was a timeout
-		if execContext.Err() == context.DeadlineExceeded {
-			log.Printf("Execution %s timed out after %v", execID, timeout)
-			// Forcefully stop the container
-			stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer stopCancel()
-			handle.Stop(stopCtx)
-			a.sendResult(context.Background(), execID, nil, fmt.Sprintf("Execution timed out after %v", timeout))
-			return
-		}
+		// Determine which of the boundaries fired. The context deadline fires
+		// for job-timeout and absolute-deadline; lease loss cancels the context
+		// without a deadline and is tracked separately.
+		reason := classifyContextFailure(execContext, leaseState, contextBoundedByDeadline)
 
-		log.Printf("Runtime waiting error for %s: %v", execID, err)
-		a.sendResult(context.Background(), execID, nil, fmt.Sprintf("Runtime waiting error: %v", err))
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stopCancel()
+		handle.Stop(stopCtx)
+
+		switch reason {
+		case reasonDeadline:
+			log.Printf("Execution %s terminated at absolute deadline %s", execID, item.DeadlineAt.UTC().Format(time.RFC3339))
+			a.sendResultWithReason(context.Background(), execID, nil,
+				fmt.Sprintf("Execution expired at absolute deadline %s",
+					item.DeadlineAt.UTC().Format(time.RFC3339)),
+				nil, reasonDeadline)
+		case reasonLeaseLost:
+			log.Printf("Execution %s terminated after losing its queue lease", execID)
+			a.sendResultWithReason(context.Background(), execID, nil,
+				"Execution timed out: queue visibility lease lost", nil, reasonLeaseLost)
+		case reasonTimeout:
+			log.Printf("Execution %s timed out after %v", execID, effectiveTimeout)
+			a.sendResultWithReason(context.Background(), execID, nil,
+				fmt.Sprintf("Execution timed out after %v", effectiveTimeout), nil, reasonTimeout)
+		default:
+			// No boundary fired (e.g. runtime error or shutdown cancellation):
+			// report an ordinary failure and let the controller retry.
+			log.Printf("Execution %s failed: %v", execID, err)
+			a.sendResultWithReason(context.Background(), execID, nil,
+				fmt.Sprintf("Execution failed: %v", err), nil, reasonNone)
+		}
 		return
 	}
 
@@ -370,7 +462,7 @@ func (a *Agent) processItem(ctx context.Context, execID uuid.UUID, payload json.
 			// TODO: decide if this is a failure or not
 		}
 
-		a.sendResultWithResult(context.Background(), execID, &result.ExitCode, "", execResult)
+		a.sendResultWithReason(context.Background(), execID, &result.ExitCode, "", execResult, reasonNone)
 	} else {
 		log.Printf("Execution %s failed with code %d", execID, result.ExitCode)
 		errorMessage := fmt.Sprintf("Exit code %d", result.ExitCode)
@@ -379,8 +471,29 @@ func (a *Agent) processItem(ctx context.Context, execID uuid.UUID, payload json.
 			span.RecordError(result.Error)
 		}
 		// status already defaults to "failure"
-		a.sendResult(context.Background(), execID, &result.ExitCode, errorMessage)
+		a.sendResultWithReason(context.Background(), execID, &result.ExitCode, errorMessage, nil, reasonNone)
 	}
+}
+
+// classifyContextFailure decides which boundary terminated the attempt after
+// the runtime reports an error. Classification is deterministic:
+//  1. An expired lease always wins: another worker may already own the job.
+//  2. A context deadline is the job timeout or the absolute deadline, decided
+//     by the source flag recorded when the context was created (no wall-clock
+//     guessing at classification time).
+//  3. Any other cancellation (e.g. the worker shutting down) carries no
+//     boundary reason; the controller applies its ordinary retry policy.
+func classifyContextFailure(execCtx context.Context, lease *leaseGuard, boundedByDeadline bool) failureReason {
+	if lease.lost() {
+		return reasonLeaseLost
+	}
+	if execCtx.Err() == context.DeadlineExceeded {
+		if boundedByDeadline {
+			return reasonDeadline
+		}
+		return reasonTimeout
+	}
+	return reasonNone
 }
 
 func (a *Agent) getResultFromFile(handle runtime.Handle) (json.RawMessage, error) {
@@ -411,17 +524,17 @@ func (a *Agent) getResultFromFile(handle runtime.Handle) (json.RawMessage, error
 	return execResult, nil
 }
 
-func (a *Agent) sendResult(ctx context.Context, executionID uuid.UUID, exitCode *int, errMsg string) error {
-	return a.sendResultWithResult(ctx, executionID, exitCode, errMsg, nil)
-}
-
-func (a *Agent) sendResultWithResult(ctx context.Context, executionID uuid.UUID, exitCode *int, errMsg string, result json.RawMessage) error {
+// sendResultWithReason reports the execution outcome and, on failure, which
+// boundary was responsible. The controller maps the reason to the appropriate
+// terminal state (EXPIRED vs FAILED) and retry policy.
+func (a *Agent) sendResultWithReason(ctx context.Context, executionID uuid.UUID, exitCode *int, errMsg string, result json.RawMessage, reason failureReason) error {
 	url := fmt.Sprintf("%s/internal/executions/%s/result", a.config.ControllerURL, executionID)
 
 	body := api.ExecutionResultRequest{
 		ExitCode: exitCode,
 		Error:    errMsg,
 		Result:   result,
+		Reason:   string(reason),
 	}
 	reqBody, _ := json.Marshal(body)
 	resp, err := a.doWithRetry(ctx, http.MethodPut, url, reqBody)
@@ -435,7 +548,9 @@ func (a *Agent) sendResultWithResult(ctx context.Context, executionID uuid.UUID,
 
 // runHeartbeat refreshes the visibility timeout periodically while a job is executing.
 // This prevents long-running jobs from being picked up by another worker.
-func (a *Agent) runHeartbeat(ctx context.Context, execID uuid.UUID) {
+// Every successful heartbeat returns the effective lease boundary (clamped by
+// the controller to the absolute deadline), which feeds the lease guard.
+func (a *Agent) runHeartbeat(ctx context.Context, execID uuid.UUID, lease *leaseGuard) {
 	ticker := time.NewTicker(a.config.HeartbeatInterval)
 	defer ticker.Stop()
 
@@ -446,12 +561,23 @@ func (a *Agent) runHeartbeat(ctx context.Context, execID uuid.UUID) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			// Extend visibility timeout
 			resp, err := a.doWithRetry(ctx, http.MethodPut, url, nil)
 			if err != nil {
 				log.Printf("CRITICAL: Heartbeat failed permanently for %s: %v", execID, err)
-			} else {
-				defer resp.Body.Close()
+				// Do not mark the lease lost here: doWithRetry exhausted its own
+				// retries, but the lease guard independently enforces the real
+				// boundary based on the last known expiry time.
+				continue
+			}
+			var hb api.HeartbeatResponse
+			if decodeErr := json.NewDecoder(resp.Body).Decode(&hb); decodeErr != nil {
+				log.Printf("Heartbeat response decode failed for %s: %v", execID, decodeErr)
+				resp.Body.Close()
+				continue
+			}
+			resp.Body.Close()
+			if !hb.LeaseExpiresAt.IsZero() {
+				lease.update(hb.LeaseExpiresAt)
 			}
 		}
 	}

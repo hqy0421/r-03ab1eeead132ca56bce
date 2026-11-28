@@ -13,7 +13,7 @@ import (
 var statusCmd = &cobra.Command{
 	Use:   "status [execution_id]",
 	Short: "Get status of an execution",
-	Long:  `Retrieve detailed status information for a job execution, including its current state (PENDING, RUNNING, SUCCEEDED, FAILED), exit code, and timestamps.`,
+	Long:  `Retrieve detailed status information for a job execution, including its current state (PENDING, RUNNING, SUCCEEDED, FAILED, CANCELLED, EXPIRED), exit code, deadline, and timestamps.`,
 	Args:  cobra.ExactArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
 		executionID := args[0]
@@ -76,6 +76,11 @@ func printStatus(cmd *cobra.Command, execution *api.ExecutionResponse) {
 	// Timestamps with relative time
 	cmd.Printf("%sStarted:%s     %s\n", colorDim, colorReset, formatTimeWithRelative(execution.StartedAt))
 
+	// Absolute deadline (if set)
+	if execution.DeadlineAt != nil {
+		cmd.Printf("%sDeadline:%s    %s\n", colorDim, colorReset, formatTimeWithRelative(execution.DeadlineAt))
+	}
+
 	// Duration if both times available
 	if execution.StartedAt != nil && execution.CompletedAt != nil {
 		duration := execution.CompletedAt.Sub(*execution.StartedAt)
@@ -108,13 +113,14 @@ func printStatus(cmd *cobra.Command, execution *api.ExecutionResponse) {
 
 // ANSI color codes
 const (
-	colorReset  = "\033[0m"
-	colorBold   = "\033[1m"
-	colorDim    = "\033[2m"
-	colorRed    = "\033[31m"
-	colorGreen  = "\033[32m"
-	colorYellow = "\033[33m"
-	colorCyan   = "\033[36m"
+	colorReset   = "\033[0m"
+	colorBold    = "\033[1m"
+	colorDim     = "\033[2m"
+	colorRed     = "\033[31m"
+	colorGreen   = "\033[32m"
+	colorYellow  = "\033[33m"
+	colorMagenta = "\033[35m"
+	colorCyan    = "\033[36m"
 )
 
 func statusIcon(status string) string {
@@ -123,6 +129,10 @@ func statusIcon(status string) string {
 		return colorGreen + "✓" + colorReset
 	case "FAILED":
 		return colorRed + "✗" + colorReset
+	case "EXPIRED":
+		return colorMagenta + "⏰" + colorReset
+	case "CANCELLED":
+		return colorYellow + "⊘" + colorReset
 	case "RUNNING":
 		return colorYellow + "⏳" + colorReset
 	case "PENDING":
@@ -139,6 +149,10 @@ func colorizeStatus(status string) string {
 		return icon + " " + colorGreen + status + colorReset
 	case "FAILED":
 		return icon + " " + colorRed + status + colorReset
+	case "EXPIRED":
+		return icon + " " + colorMagenta + status + colorReset
+	case "CANCELLED":
+		return icon + " " + colorYellow + status + colorReset
 	case "RUNNING":
 		return icon + " " + colorYellow + status + colorReset
 	case "PENDING":

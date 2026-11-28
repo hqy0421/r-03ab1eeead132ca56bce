@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"jobplane/pkg/api"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
@@ -25,6 +26,7 @@ Example:
 		command, _ := flags.GetStringArray("command")
 		timeout, _ := flags.GetInt("timeout")
 		priority, _ := flags.GetInt("priority")
+		deadline, _ := flags.GetString("deadline")
 
 		url := viper.GetString("url")
 		token := viper.GetString("token")
@@ -71,8 +73,17 @@ Example:
 		}
 
 		// Step 2: Run the job
-		// Empty request since submit triggers execution immediately
-		runResult, err := client.RunJob(createResult.JobID, api.RunJobRequest{})
+		runReq := api.RunJobRequest{}
+		if deadline != "" {
+			d, err := time.Parse(time.RFC3339, deadline)
+			if err != nil {
+				cmd.Printf("Invalid deadline format. Use RFC3339 (e.g. 2024-01-01T12:00:00Z): %v\n", err)
+				return
+			}
+			runReq.DeadlineAt = &d
+		}
+
+		runResult, err := client.RunJob(createResult.JobID, runReq)
 		if err != nil {
 			if apiErr, ok := err.(*APIError); ok {
 				cmd.Printf("Job created (ID: %s) but run failed (%d): %s\n", createResult.JobID, apiErr.StatusCode, apiErr.Message)
@@ -93,6 +104,7 @@ func init() {
 	flags.StringArrayP("command", "c", []string{}, "Command to execute (required)")
 	flags.Int("timeout", 0, "Default timeout in seconds (optional)")
 	flags.IntP("priority", "p", 0, "Job priority (higher is more urgent)")
+	flags.String("deadline", "", "Absolute execution deadline (RFC3339); the job is not started past this time")
 
 	rootCmd.AddCommand(submitCmd)
 }

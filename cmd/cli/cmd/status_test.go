@@ -372,6 +372,53 @@ func TestStatusCommand_WithCallbackStatus(t *testing.T) {
 	}
 }
 
+func TestStatusCommand_ExpiredWithDeadline(t *testing.T) {
+	resetViper()
+
+	startTime := time.Now().Add(-10 * time.Minute)
+	endTime := time.Now().Add(-9 * time.Minute)
+	deadline := time.Now().Add(-9 * time.Minute)
+	errMsg := "Execution expired at absolute deadline"
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		resp := api.ExecutionResponse{
+			ID:          "exec-expired",
+			Status:      "EXPIRED",
+			Attempt:     2,
+			StartedAt:   &startTime,
+			CompletedAt: &endTime,
+			DeadlineAt:  &deadline,
+			Error:       &errMsg,
+		}
+		w.WriteHeader(http.StatusOK)
+		json.NewEncoder(w).Encode(resp)
+	}))
+	defer server.Close()
+
+	viper.Set("url", server.URL)
+	viper.Set("token", "test-token")
+
+	var stdout bytes.Buffer
+	rootCmd.SetOut(&stdout)
+	rootCmd.SetErr(&stdout)
+	rootCmd.SetArgs([]string{"status", "exec-expired"})
+
+	if err := rootCmd.Execute(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	output := stdout.String()
+	if !strings.Contains(output, "EXPIRED") {
+		t.Errorf("expected EXPIRED status, got: %s", output)
+	}
+	if !strings.Contains(output, "Deadline:") {
+		t.Errorf("expected Deadline line in output, got: %s", output)
+	}
+	if !strings.Contains(output, errMsg) {
+		t.Errorf("expected expiry error message, got: %s", output)
+	}
+}
+
 func TestColorizeCallbackStatus(t *testing.T) {
 	tests := []struct {
 		status   string
@@ -398,6 +445,8 @@ func TestColorizeStatus(t *testing.T) {
 	}{
 		{"SUCCEEDED", "SUCCEEDED"},
 		{"FAILED", "FAILED"},
+		{"EXPIRED", "EXPIRED"},
+		{"CANCELLED", "CANCELLED"},
 		{"RUNNING", "RUNNING"},
 		{"PENDING", "PENDING"},
 		{"UNKNOWN", "UNKNOWN"},
@@ -418,6 +467,8 @@ func TestStatusIcon(t *testing.T) {
 	}{
 		{"SUCCEEDED", "✓"},
 		{"FAILED", "✗"},
+		{"EXPIRED", "⏰"},
+		{"CANCELLED", "⊘"},
 		{"RUNNING", "⏳"},
 		{"PENDING", "◯"},
 		{"UNKNOWN", "•"},

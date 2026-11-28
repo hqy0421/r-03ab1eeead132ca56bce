@@ -52,9 +52,12 @@ type Execution struct {
 	CallbackStatus  *string
 	Result          json.RawMessage
 	ScheduledAt     *time.Time
-	CreatedAt       time.Time
-	StartedAt       *time.Time
-	CompletedAt     *time.Time
+	// DeadlineAt is the absolute point in time after which the execution has
+	// lost its value. NULL means no absolute deadline.
+	DeadlineAt  *time.Time
+	CreatedAt   time.Time
+	StartedAt   *time.Time
+	CompletedAt *time.Time
 }
 
 type LogEntry struct {
@@ -87,6 +90,9 @@ const (
 	ExecutionStatusCompleted ExecutionStatus = "SUCCEEDED"
 	ExecutionStatusFailed    ExecutionStatus = "FAILED"
 	ExecutionStatusCancelled ExecutionStatus = "CANCELLED"
+	// ExecutionStatusExpired is a terminal state meaning the execution's
+	// absolute deadline was reached before it could produce a result.
+	ExecutionStatusExpired ExecutionStatus = "EXPIRED"
 )
 
 const (

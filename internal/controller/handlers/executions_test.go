@@ -3,6 +3,7 @@ package handlers
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"jobplane/internal/controller/middleware"
@@ -242,6 +243,14 @@ func TestInternalHeartbeat(t *testing.T) {
 			},
 			expectedStatus: http.StatusInternalServerError,
 		},
+		{
+			name:        "Lease Gone returns 410",
+			executionID: executionID.String(),
+			mockSetup: func(m *mockStore) {
+				m.getLeaseErr = sql.ErrNoRows
+			},
+			expectedStatus: http.StatusGone,
+		},
 	}
 
 	for _, tt := range tests {
@@ -270,6 +279,17 @@ func TestInternalHeartbeat(t *testing.T) {
 			if tt.verify != nil {
 				tt.verify(mock.capturedVisibleAfter, 10)
 			}
+
+			// On success the effective lease boundary is returned to the worker.
+			if tt.expectedStatus == http.StatusOK {
+				var hb api.HeartbeatResponse
+				if err := json.Unmarshal(rr.Body.Bytes(), &hb); err != nil {
+					t.Fatalf("failed to decode heartbeat response: %v", err)
+				}
+				if hb.LeaseExpiresAt.IsZero() {
+					t.Error("expected non-zero lease_expires_at in heartbeat response")
+				}
+			}
 		})
 	}
 }
@@ -285,6 +305,7 @@ func TestInternalUpdateResult(t *testing.T) {
 		mockSetup      func(*mockStore)
 		expectedStatus int
 		expectWebhook  bool
+		expectRoute    string // "", "complete", "fail", "expire"
 	}{
 		{
 			name:        "Success - Completed with callback",
@@ -363,6 +384,93 @@ func TestInternalUpdateResult(t *testing.T) {
 			expectedStatus: http.StatusInternalServerError,
 			expectWebhook:  false,
 		},
+		{
+			name:        "Deadline reason routes to Expire, not Fail",
+			executionID: executionID.String(),
+			body:        `{"exit_code": -1, "error": "Execution expired at absolute deadline", "reason": "deadline"}`,
+			mockSetup: func(m *mockStore) {
+				m.getExecutionResp = &store.Execution{
+					ID:          executionID,
+					Status:      store.ExecutionStatusRunning,
+					CallbackURL: &callbackURL,
+				}
+			},
+			expectedStatus: http.StatusOK,
+			expectWebhook:  true,
+			expectRoute:    "expire",
+		},
+		{
+			name:        "Lease-lost reason still routes to Fail (retryable)",
+			executionID: executionID.String(),
+			body:        `{"exit_code": -1, "error": "lease lost", "reason": "lease_lost"}`,
+			mockSetup: func(m *mockStore) {
+				m.getExecutionResp = &store.Execution{
+					ID:          executionID,
+					Status:      store.ExecutionStatusRunning,
+					CallbackURL: &callbackURL,
+				}
+			},
+			expectedStatus: http.StatusOK,
+			expectWebhook:  true,
+			expectRoute:    "fail",
+		},
+		{
+			name:        "Job timeout reason routes to Fail, not Expire",
+			executionID: executionID.String(),
+			body:        `{"exit_code": -1, "error": "Execution timed out", "reason": "timeout"}`,
+			mockSetup: func(m *mockStore) {
+				m.getExecutionResp = &store.Execution{
+					ID:          executionID,
+					Status:      store.ExecutionStatusRunning,
+					CallbackURL: &callbackURL,
+				}
+			},
+			expectedStatus: http.StatusOK,
+			expectWebhook:  true,
+			expectRoute:    "fail",
+		},
+		{
+			name:        "Expire store error surfaced",
+			executionID: executionID.String(),
+			body:        `{"exit_code": -1, "error": "expired", "reason": "deadline"}`,
+			mockSetup: func(m *mockStore) {
+				m.expireErr = errors.New("db failed")
+			},
+			expectedStatus: http.StatusInternalServerError,
+			expectWebhook:  false,
+			expectRoute:    "expire",
+		},
+		{
+			name:        "Duplicate completion of terminal execution is idempotently accepted",
+			executionID: executionID.String(),
+			body:        `{"exit_code": 0, "error": ""}`,
+			mockSetup: func(m *mockStore) {
+				m.completeErr = store.ErrAlreadyTerminal
+			},
+			expectedStatus: http.StatusOK,
+			expectWebhook:  false,
+		},
+		{
+			name:        "Duplicate failure of terminal execution is idempotently accepted",
+			executionID: executionID.String(),
+			body:        `{"exit_code": 1, "error": "late result"}`,
+			mockSetup: func(m *mockStore) {
+				m.failErr = store.ErrAlreadyTerminal
+			},
+			expectedStatus: http.StatusOK,
+			expectWebhook:  false,
+		},
+		{
+			name:        "Duplicate expiry of terminal execution is idempotently accepted",
+			executionID: executionID.String(),
+			body:        `{"exit_code": -1, "error": "expired", "reason": "deadline"}`,
+			mockSetup: func(m *mockStore) {
+				m.expireErr = store.ErrAlreadyTerminal
+			},
+			expectedStatus: http.StatusOK,
+			expectWebhook:  false,
+			expectRoute:    "expire",
+		},
 	}
 
 	for _, tt := range tests {
@@ -395,6 +503,21 @@ func TestInternalUpdateResult(t *testing.T) {
 			}
 			if !tt.expectWebhook && wd.called() > 0 {
 				t.Error("expected no webhook trigger, but it was called")
+			}
+
+			switch tt.expectRoute {
+			case "expire":
+				if mock.expireCalls != 1 || mock.failCalls != 0 {
+					t.Errorf("expected 1 Expire and 0 Fail calls, got expire=%d fail=%d", mock.expireCalls, mock.failCalls)
+				}
+			case "fail":
+				if mock.failCalls != 1 || mock.expireCalls != 0 {
+					t.Errorf("expected 1 Fail and 0 Expire calls, got fail=%d expire=%d", mock.failCalls, mock.expireCalls)
+				}
+			case "complete":
+				if mock.completeCalls != 1 {
+					t.Errorf("expected 1 Complete call, got %d", mock.completeCalls)
+				}
 			}
 		})
 	}
@@ -526,6 +649,18 @@ func TestRetryDLQExecution(t *testing.T) {
 				}
 			},
 			expectedStatus: http.StatusNotFound,
+		},
+		{
+			name:        "Expired execution cannot be retried",
+			executionID: executionID.String(),
+			mockSetup: func(m *mockStore) {
+				m.getExecutionResp = &store.Execution{
+					ID:       executionID,
+					TenantID: tenantID,
+					Status:   store.ExecutionStatusExpired,
+				}
+			},
+			expectedStatus: http.StatusUnprocessableEntity,
 		},
 		{
 			name:        "Retry Store Error",

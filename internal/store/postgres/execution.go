@@ -20,6 +20,7 @@ func (s *Store) GetExecutionByID(ctx context.Context, id uuid.UUID) (*store.Exec
 		&execution.CreatedAt, &execution.ScheduledAt, &execution.StartedAt,
 		&execution.CompletedAt, &execution.Result,
 		&execution.CallbackURL, &execution.CallbackHeaders, &execution.CallbackStatus,
+		&execution.DeadlineAt,
 	)
 	if err != nil {
 		return nil, err

@@ -36,13 +36,13 @@ func TestGetExecutionByID_Success(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{
 			"id", "job_id", "tenant_id", "status", "priority", "attempt",
 			"exit_code", "error_message", "retried_from",
-			"scheduled_at", "created_at", "started_at", "finished_at", "result",
-			"callback_url", "callback_headers", "callback_status",
+			"created_at", "scheduled_at", "started_at", "finished_at", "result",
+			"callback_url", "callback_headers", "callback_status", "deadline_at",
 		}).AddRow(
 			executionID, jobID, tenantID, "SUCCEEDED", 61, 1,
 			exitCode, errMsg, nil,
 			now, now, startedAt, completedAt, []byte(nil),
-			callbackURL, callbackHeaders, callbackStatus,
+			callbackURL, callbackHeaders, callbackStatus, nil,
 		))
 
 	execution, err := s.GetExecutionByID(ctx, executionID)

@@ -10,6 +10,7 @@ import (
 
 var scheduleAt string
 var callbackURL string
+var deadlineAt string
 
 var runCmd = &cobra.Command{
 	Use:   "run [job_id]",
@@ -37,6 +38,16 @@ var runCmd = &cobra.Command{
 			req.ScheduledAt = &t
 		}
 
+		if deadlineAt != "" {
+			d, err := time.Parse(time.RFC3339, deadlineAt)
+			if err != nil {
+				cmd.Printf("Invalid deadline format. Use RFC3339 (e.g. 2024-01-01T12:00:00Z): %v\n", err)
+				return
+			}
+
+			req.DeadlineAt = &d
+		}
+
 		if callbackURL != "" {
 			req.CallbackURL = &callbackURL
 		}
@@ -58,6 +69,7 @@ var runCmd = &cobra.Command{
 
 func init() {
 	runCmd.Flags().StringVar(&scheduleAt, "schedule", "", "Schedule execution at specific time (RFC3339)")
+	runCmd.Flags().StringVar(&deadlineAt, "deadline", "", "Absolute execution deadline (RFC3339); the job is not started past this time")
 	runCmd.Flags().StringVar(&callbackURL, "callback-url", "", "Callback URL to notify when job is completed")
 	rootCmd.AddCommand(runCmd)
 }

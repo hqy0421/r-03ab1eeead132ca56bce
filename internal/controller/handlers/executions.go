@@ -3,7 +3,9 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"jobplane/internal/controller/middleware"
+	"jobplane/internal/store"
 	"jobplane/pkg/api"
 	"log"
 	"net/http"
@@ -43,6 +45,7 @@ func (h *Handlers) GetExecution(w http.ResponseWriter, r *http.Request) {
 		Priority:    execution.Priority,
 		Attempt:     execution.Attempt,
 		ScheduledAt: execution.ScheduledAt,
+		DeadlineAt:  execution.DeadlineAt,
 		StartedAt:   execution.StartedAt,
 		CompletedAt: execution.CompletedAt,
 		ExitCode:    execution.ExitCode,
@@ -130,6 +133,13 @@ func (h *Handlers) RetryDQLExecution(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// An expired execution can never be retried: its deadline was a hard
+	// business boundary and it was deliberately never placed in the DLQ.
+	if execution.Status == store.ExecutionStatusExpired {
+		h.httpError(w, "Expired executions cannot be retried", http.StatusUnprocessableEntity)
+		return
+	}
+
 	newExecutionID, err := h.store.RetryFromDLQ(ctx, executionID)
 	if err != nil {
 		h.httpError(w, "Failed to retry DLQ execution", http.StatusInternalServerError)
@@ -179,8 +189,10 @@ func (h *Handlers) InternalDequeue(w http.ResponseWriter, r *http.Request) {
 
 	for _, item := range items {
 		resp.Executions = append(resp.Executions, api.DequeuedExecution{
-			ExecutionID: item.ExecutionID,
-			Payload:     item.Payload,
+			ExecutionID:    item.ExecutionID,
+			Payload:        item.Payload,
+			DeadlineAt:     item.DeadlineAt,
+			LeaseExpiresAt: item.LeaseExpiresAt,
 		})
 	}
 
@@ -189,6 +201,8 @@ func (h *Handlers) InternalDequeue(w http.ResponseWriter, r *http.Request) {
 
 // InternalHeartbeat handles PUT /internal/executions/{id}/heartbeat.
 // The worker calls this to say "I'm still working on it, don't give it to anyone else."
+// The effective lease is clamped by the store so it can never extend past the
+// execution's absolute deadline; the clamped boundary is returned to the worker.
 func (h *Handlers) InternalHeartbeat(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
@@ -199,7 +213,7 @@ func (h *Handlers) InternalHeartbeat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Extend visibility by some time from now
+	// Extend visibility by some time from now (the store clamps to deadline)
 	newVisibility := time.Now().Add(h.config.VisibilityExtension)
 
 	if err := h.store.SetVisibleAfter(ctx, nil, executionID, newVisibility); err != nil {
@@ -207,7 +221,14 @@ func (h *Handlers) InternalHeartbeat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.WriteHeader(http.StatusOK)
+	leaseExpiresAt, err := h.store.GetLeaseExpiresAt(ctx, nil, executionID)
+	if err != nil {
+		// The queue row may already be gone (terminal). Nothing to lease.
+		h.httpError(w, "Execution no longer leased", http.StatusGone)
+		return
+	}
+
+	h.respondJson(w, http.StatusOK, api.HeartbeatResponse{LeaseExpiresAt: leaseExpiresAt})
 }
 
 // InternalUpdateResult handles PUT /internal/executions/{id}/result.
@@ -231,12 +252,40 @@ func (h *Handlers) InternalUpdateResult(w http.ResponseWriter, r *http.Request) 
 	if req.ExitCode != nil && *req.ExitCode == 0 && req.Error == "" {
 		err := h.store.Complete(ctx, nil, executionID, 0, req.Result)
 		if err != nil {
+			if errors.Is(err, store.ErrAlreadyTerminal) {
+				// Duplicate result for an execution that already reached a
+				// terminal state: acknowledge idempotently so the worker stops
+				// retrying. The recorded outcome is left untouched.
+				log.Printf("Ignoring duplicate completion for already-terminal execution %s", executionID)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
 			h.httpError(w, "Failed to mark complete", http.StatusInternalServerError)
 			return
 		}
+	} else if req.Reason == api.ResultReasonDeadline {
+		// The absolute deadline was the boundary. This is a terminal EXPIRED
+		// outcome: never retried and never sent to the DLQ.
+		if err := h.store.Expire(ctx, nil, executionID, req.Error); err != nil {
+			if errors.Is(err, store.ErrAlreadyTerminal) {
+				log.Printf("Ignoring duplicate expiry for already-terminal execution %s", executionID)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			h.httpError(w, "Failed to mark expired", http.StatusInternalServerError)
+			return
+		}
 	} else {
+		// Ordinary failure (including job timeout and lost-lease boundaries).
+		// The store decides whether to retry, expire (backoff past deadline),
+		// or move to the DLQ.
 		err := h.store.Fail(ctx, nil, executionID, req.ExitCode, req.Error)
 		if err != nil {
+			if errors.Is(err, store.ErrAlreadyTerminal) {
+				log.Printf("Ignoring duplicate failure for already-terminal execution %s", executionID)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
 			h.httpError(w, "Failed to mark failed", http.StatusInternalServerError)
 			return
 		}

@@ -75,8 +75,8 @@ func (s *Store) GetJobByID(ctx context.Context, id uuid.UUID) (*store.Job, error
 // CreateExecution inserts a new execution row.
 func (s *Store) CreateExecution(ctx context.Context, tx store.DBTransaction, execution *store.Execution) error {
 	query := `
-		INSERT INTO executions (id, job_id, tenant_id, status, priority, callback_url, callback_headers, callback_status, created_at, scheduled_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		INSERT INTO executions (id, job_id, tenant_id, status, priority, callback_url, callback_headers, callback_status, created_at, scheduled_at, deadline_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 	`
 
 	_, err := tx.ExecContext(ctx, query,
@@ -90,6 +90,7 @@ func (s *Store) CreateExecution(ctx context.Context, tx store.DBTransaction, exe
 		execution.CallbackStatus,
 		execution.CreatedAt,
 		execution.ScheduledAt,
+		execution.DeadlineAt,
 	)
 	return err
 }

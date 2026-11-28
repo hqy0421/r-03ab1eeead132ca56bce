@@ -303,7 +303,7 @@ func TestCreateExecution_Success(t *testing.T) {
 			execution.ID, execution.JobID, execution.TenantID,
 			execution.Status, execution.Priority,
 			execution.CallbackURL, execution.CallbackHeaders, execution.CallbackStatus,
-			execution.CreatedAt, execution.ScheduledAt,
+			execution.CreatedAt, execution.ScheduledAt, execution.DeadlineAt,
 		).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
@@ -342,7 +342,7 @@ func TestCreateExecution_WithoutCallback(t *testing.T) {
 			execution.ID, execution.JobID, execution.TenantID,
 			execution.Status, execution.Priority,
 			nil, []byte(nil), nil,
-			execution.CreatedAt, execution.ScheduledAt,
+			execution.CreatedAt, execution.ScheduledAt, execution.DeadlineAt,
 		).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
